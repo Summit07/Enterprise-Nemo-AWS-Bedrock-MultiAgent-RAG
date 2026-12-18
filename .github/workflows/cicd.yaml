@@ -1,12 +1,19 @@
-
-name: Atlas Enterprise AI CI/CD
+name: Enterprise Multi-Agent CI/CD
 
 on:
   push:
     branches:
       - main
     paths-ignore:
-      - README.md
+      - "README.md"
+      - "docs/**"
+
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - "README.md"
+      - "docs/**"
 
   workflow_dispatch:
 
@@ -14,17 +21,17 @@ permissions:
   contents: read
 
 concurrency:
-  group: atlas-deployment
+  group: enterprise-deployment-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
 
   # ==========================================
-  # 1. CONTINUOUS INTEGRATION
+  # 1. CONTINUOUS INTEGRATION (BACKEND & FRONTEND)
   # ==========================================
 
-  integration:
-    name: Continuous Integration
+  backend-ci:
+    name: Backend CI (FastAPI)
     runs-on: ubuntu-latest
 
     steps:
@@ -34,19 +41,51 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
-      - name: Check Python Syntax
+      - name: Check Backend Python Syntax
         run: |
-          python -m compileall -q app worker scripts
+          python -m compileall -q backend
+
+      - name: Validate Docker Compose Configuration
+        run: |
+          docker compose config -q
+
+  frontend-ci:
+    name: Frontend CI (Next.js 16)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Frontend Dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Type-Check Frontend
+        working-directory: frontend
+        run: npx tsc --noEmit
+
+      - name: Build Frontend
+        working-directory: frontend
+        run: npm run build
 
   # ==========================================
   # 2. CONTINUOUS DELIVERY - BUILD AND PUSH ECR
   # ==========================================
 
   build-and-push-ecr-image:
-    name: Continuous Delivery
-    needs: integration
+    name: Continuous Delivery (Backend & Frontend)
+    needs: [backend-ci, frontend-ci]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment: production
 
@@ -65,7 +104,7 @@ jobs:
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Build and Push Docker Image
+      - name: Build and Push Backend & Frontend Images
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY_NAME }}
@@ -76,33 +115,38 @@ jobs:
           test -n "$ECR_REGISTRY"
           test -n "$ECR_REPOSITORY"
 
-          IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          BACKEND_IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:backend-$IMAGE_TAG"
+          FRONTEND_IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:frontend-$IMAGE_TAG"
 
-          echo "Building Docker image..."
-          docker build -t "$IMAGE" .
+          echo "Building Backend Docker image..."
+          docker build -t "$BACKEND_IMAGE" -f backend/Dockerfile ./backend
 
-          echo "Pushing image to Amazon ECR..."
-          docker push "$IMAGE"
+          echo "Building Frontend Docker image..."
+          docker build \
+            --build-arg BACKEND_URL=http://enterprise-backend:8000 \
+            -t "$FRONTEND_IMAGE" \
+            -f frontend/Dockerfile \
+            ./frontend
 
-          echo "Docker image pushed successfully"
+          echo "Pushing images to Amazon ECR..."
+          docker push "$BACKEND_IMAGE"
+          docker push "$FRONTEND_IMAGE"
+
+          echo "Backend and Frontend Docker images pushed successfully"
 
   # ==========================================
   # 3. CONTINUOUS DEPLOYMENT - EC2
   # ==========================================
 
   continuous-deployment:
-    name: Continuous Deployment
+    name: Continuous Deployment (EC2)
     needs: build-and-push-ecr-image
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
 
-    runs-on: [self-hosted, linux, x64, atlas-ec2]
+    runs-on: [self-hosted, linux, x64, enterprise-ec2]
     environment: production
 
     steps:
-
-      # ----------------------------------------
-      # AWS AUTHENTICATION
-      # ----------------------------------------
-
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -113,11 +157,7 @@ jobs:
       - name: Login to Amazon ECR
         uses: aws-actions/amazon-ecr-login@v2
 
-      # ----------------------------------------
-      # CONSTRUCT DOCKER IMAGE URI
-      # ----------------------------------------
-
-      - name: Construct ECR Image URI
+      - name: Construct ECR Image URIs
         id: image
         env:
           AWS_REGION: ${{ secrets.AWS_REGION }}
@@ -132,53 +172,25 @@ jobs:
 
           REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
 
-          IMAGE="${REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+          echo "backend=${REGISTRY}/${ECR_REPOSITORY}:backend-${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "frontend=${REGISTRY}/${ECR_REPOSITORY}:frontend-${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
 
-          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
-          echo "ECR image URI constructed successfully"
-
-      # ----------------------------------------
-      # PULL IMAGE
-      # ----------------------------------------
-
-      - name: Pull Docker Image
+      - name: Pull Docker Images
         env:
-          IMAGE: ${{ steps.image.outputs.image }}
+          BACKEND_IMAGE: ${{ steps.image.outputs.backend }}
+          FRONTEND_IMAGE: ${{ steps.image.outputs.frontend }}
         run: |
           set -euo pipefail
-          docker pull "$IMAGE"
-
-      # ----------------------------------------
-      # VALIDATE APPLICATION SECRETS
-      # ----------------------------------------
+          docker pull "$BACKEND_IMAGE"
+          docker pull "$FRONTEND_IMAGE"
 
       - name: Validate Application Secrets
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_REGION: ${{ secrets.AWS_REGION }}
-          S3_BUCKET: ${{ secrets.S3_BUCKET }}
-
-          BEDROCK_EMBED_MODEL: ${{ secrets.BEDROCK_EMBED_MODEL }}
-          BEDROCK_CHAT_MODEL: ${{ secrets.BEDROCK_CHAT_MODEL }}
-          EMBED_DIM: ${{ secrets.EMBED_DIM }}
-
           PINECONE_API_KEY: ${{ secrets.PINECONE_API_KEY }}
-          PINECONE_INDEX_NAME: ${{ secrets.PINECONE_INDEX_NAME }}
-          PINECONE_CLOUD: ${{ secrets.PINECONE_CLOUD }}
-          PINECONE_REGION: ${{ secrets.PINECONE_REGION }}
-          PINECONE_READY_TIMEOUT: ${{ secrets.PINECONE_READY_TIMEOUT }}
-
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-
-          RIUS_API_KEY: ${{ secrets.RIUS_API_KEY }}
-          RIUS_SERVICE_NAME: ${{ secrets.RIUS_SERVICE_NAME }}
-          RIUS_DISABLED: ${{ secrets.RIUS_DISABLED }}
-          RIUS_CAPTURE_CONTENT: ${{ secrets.RIUS_CAPTURE_CONTENT }}
-
-          HITL_ENABLED: ${{ secrets.HITL_ENABLED }}
-          MEMORY_TURNS: ${{ secrets.MEMORY_TURNS }}
-
         run: |
           set -euo pipefail
 
@@ -186,22 +198,8 @@ jobs:
             AWS_ACCESS_KEY_ID
             AWS_SECRET_ACCESS_KEY
             AWS_REGION
-            S3_BUCKET
-            BEDROCK_EMBED_MODEL
-            BEDROCK_CHAT_MODEL
-            EMBED_DIM
             PINECONE_API_KEY
-            PINECONE_INDEX_NAME
-            PINECONE_CLOUD
-            PINECONE_REGION
-            PINECONE_READY_TIMEOUT
             DATABASE_URL
-            RIUS_API_KEY
-            RIUS_SERVICE_NAME
-            RIUS_DISABLED
-            RIUS_CAPTURE_CONTENT
-            HITL_ENABLED
-            MEMORY_TURNS
           )
 
           for name in "${REQUIRED[@]}"; do
@@ -213,113 +211,80 @@ jobs:
 
           echo "All required application secrets are available"
 
-      # ----------------------------------------
-      # STOP EXISTING CONTAINER
-      # ----------------------------------------
-
-      - name: Stop Old Container
+      - name: Stop Old Containers & Ensure Network
         run: |
-          docker rm -f atlas-enterprise-ai || true
+          docker rm -f enterprise-frontend enterprise-backend || true
+          docker network inspect enterprise-network >/dev/null 2>&1 || docker network create enterprise-network
 
-      # ----------------------------------------
-      # START NEW CONTAINER WITH GITHUB SECRETS
-      # ----------------------------------------
-
-      - name: Start New Container
+      - name: Start Backend & Frontend Containers
         env:
-          IMAGE: ${{ steps.image.outputs.image }}
-
-          # AWS
+          BACKEND_IMAGE: ${{ steps.image.outputs.backend }}
+          FRONTEND_IMAGE: ${{ steps.image.outputs.frontend }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_REGION: ${{ secrets.AWS_REGION }}
           AWS_DEFAULT_REGION: ${{ secrets.AWS_REGION }}
-          S3_BUCKET: ${{ secrets.S3_BUCKET }}
-
-          # Bedrock
-          BEDROCK_EMBED_MODEL: ${{ secrets.BEDROCK_EMBED_MODEL }}
-          BEDROCK_CHAT_MODEL: ${{ secrets.BEDROCK_CHAT_MODEL }}
-          EMBED_DIM: ${{ secrets.EMBED_DIM }}
-
-          # Pinecone
+          BEDROCK_CHAT_MODEL: ${{ secrets.BEDROCK_CHAT_MODEL || 'amazon.nova-lite-v1:0' }}
+          BEDROCK_EMBED_MODEL: ${{ secrets.BEDROCK_EMBED_MODEL || 'amazon.titan-embed-text-v2:0' }}
           PINECONE_API_KEY: ${{ secrets.PINECONE_API_KEY }}
-          PINECONE_INDEX_NAME: ${{ secrets.PINECONE_INDEX_NAME }}
-          PINECONE_CLOUD: ${{ secrets.PINECONE_CLOUD }}
-          PINECONE_REGION: ${{ secrets.PINECONE_REGION }}
-          PINECONE_READY_TIMEOUT: ${{ secrets.PINECONE_READY_TIMEOUT }}
-
-          # PostgreSQL
+          PINECONE_INDEX: ${{ secrets.PINECONE_INDEX || secrets.PINECONE_INDEX_NAME || 'enterprise-multi-agent' }}
+          PINECONE_CLOUD: ${{ secrets.PINECONE_CLOUD || 'aws' }}
+          PINECONE_REGION: ${{ secrets.PINECONE_REGION || 'us-east-1' }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-
-          # RIUS Observability
           RIUS_API_KEY: ${{ secrets.RIUS_API_KEY }}
-          RIUS_SERVICE_NAME: ${{ secrets.RIUS_SERVICE_NAME }}
-          RIUS_DISABLED: ${{ secrets.RIUS_DISABLED }}
-          RIUS_CAPTURE_CONTENT: ${{ secrets.RIUS_CAPTURE_CONTENT }}
-
-          # Application
-          HITL_ENABLED: ${{ secrets.HITL_ENABLED }}
-          MEMORY_TURNS: ${{ secrets.MEMORY_TURNS }}
-
+          RIUS_SERVICE_NAME: ${{ secrets.RIUS_SERVICE_NAME || 'enterprise-multi-agent' }}
+          RIUS_CAPTURE_CONTENT: ${{ secrets.RIUS_CAPTURE_CONTENT || 'false' }}
+          ENABLE_NEMO: ${{ secrets.ENABLE_NEMO || 'true' }}
         run: |
           set -euo pipefail
 
           docker run -d \
-            --name atlas-enterprise-ai \
+            --name enterprise-backend \
+            --network enterprise-network \
             --restart unless-stopped \
             -e AWS_ACCESS_KEY_ID \
             -e AWS_SECRET_ACCESS_KEY \
             -e AWS_REGION \
             -e AWS_DEFAULT_REGION \
-            -e S3_BUCKET \
-            -e BEDROCK_EMBED_MODEL \
             -e BEDROCK_CHAT_MODEL \
-            -e EMBED_DIM \
+            -e BEDROCK_EMBED_MODEL \
             -e PINECONE_API_KEY \
-            -e PINECONE_INDEX_NAME \
+            -e PINECONE_INDEX \
             -e PINECONE_CLOUD \
             -e PINECONE_REGION \
-            -e PINECONE_READY_TIMEOUT \
             -e DATABASE_URL \
             -e RIUS_API_KEY \
             -e RIUS_SERVICE_NAME \
-            -e RIUS_DISABLED \
             -e RIUS_CAPTURE_CONTENT \
-            -e HITL_ENABLED \
-            -e MEMORY_TURNS \
+            -e ENABLE_NEMO \
             -p 8000:8000 \
-            "$IMAGE"
+            "$BACKEND_IMAGE"
 
-      # ----------------------------------------
-      # VERIFY DEPLOYMENT
-      # ----------------------------------------
+          docker run -d \
+            --name enterprise-frontend \
+            --network enterprise-network \
+            --restart unless-stopped \
+            -e BACKEND_URL=http://enterprise-backend:8000 \
+            -p 3000:3000 \
+            "$FRONTEND_IMAGE"
 
       - name: Verify Deployment
         run: |
           set -euo pipefail
-
           sleep 10
 
-          if ! docker inspect \
-            -f '{{.State.Running}}' \
-            atlas-enterprise-ai | grep -qx true; then
+          for container in enterprise-backend enterprise-frontend; do
+            if ! docker inspect -f '{{.State.Running}}' "$container" | grep -qx true; then
+              echo "::error::$container is not running"
+              docker logs --tail 100 "$container"
+              exit 1
+            fi
+          done
 
-            echo "::error::Container is not running"
-            docker logs --tail 100 atlas-enterprise-ai
-            exit 1
-          fi
+          curl --fail --silent --show-error --retry 5 --retry-delay 3 http://127.0.0.1:8000/api/health > /dev/null
+          curl --fail --silent --show-error --retry 5 --retry-delay 3 http://127.0.0.1:3000/ > /dev/null
 
-          curl --fail --silent --show-error \
-            --retry 5 \
-            --retry-delay 3 \
-            http://127.0.0.1:8000/ \
-            > /dev/null
-
-          echo "Atlas Enterprise AI deployed successfully"
-
-      # ----------------------------------------
-      # CLEANUP
-      # ----------------------------------------
+          echo "Backend and Frontend deployed successfully"
 
       - name: Clean Unused Docker Images
         run: |
